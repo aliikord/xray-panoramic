@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dental Panoramic — drop a DICOM</title>
+<script src="https://cdn.jsdelivr.net/npm/dicom-parser@1.8.21/dist/dicomParser.min.js"></script>
+<style>
+  :root{ --bg:#0a0d11; --panel:#141a22; --line:#1f2936; --text:#e6edf3; --muted:#8a97a7; --gold:#d4af37; }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;height:100%;overflow:hidden}
+  header{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;background:#0e141c}
+  header h1{font-size:15px;margin:0;color:var(--gold);font-weight:600}
+  header .sub{color:var(--muted);font-size:12px}
+  header .grow{flex:1}
+  label.btn{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:7px 14px;border-radius:6px;font-size:13px;cursor:pointer}
+  label.btn:hover{border-color:var(--gold)}
+  input[type=file]{display:none}
+
+  #drop{position:absolute;inset:50px 0 0 0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:var(--muted)}
+  #drop.drag{background:rgba(212,175,55,0.08);outline:2px dashed var(--gold);outline-offset:-20px}
+  #drop .big{font-size:20px;color:var(--text)}
+  #drop .hint{font-size:12px}
+
+  #stage{position:absolute;inset:50px 0 44px 0;display:none;align-items:center;justify-content:center;background:#000}
+  #stage canvas{max-width:100%;max-height:100%;display:block;box-shadow:0 0 30px rgba(212,175,55,0.15)}
+
+  #status{position:fixed;bottom:0;left:0;right:0;padding:8px 16px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);background:#0e141c;display:flex;gap:14px;align-items:center}
+  #status .grow{flex:1}
+  #status input[type=range]{width:120px;vertical-align:middle}
+  #status label{color:var(--muted)}
+  #progress{display:inline-block;width:240px;height:6px;background:#1a222d;border-radius:3px;overflow:hidden;vertical-align:middle;margin-left:10px}
+  #progress div{height:100%;background:var(--gold);width:0%;transition:width .15s}
+
+  button{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:4px 10px;border-radius:4px;cursor:pointer;font-size:12px}
+  button:hover{border-color:var(--gold)}
+  button:disabled{opacity:.4;cursor:not-allowed}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>🦷 Dental Panoramic</h1>
+  <span class="sub">drop any dental CBCT DICOM — get the unrolled pano</span>
+  <span class="grow"></span>
+  <label class="btn" for="fileInput">📁 Choose DICOM</label>
+  <input type="file" id="fileInput" accept=".dcm,application/dicom">
+</header>
+
+<div id="drop">
+  <div class="big">Drop a DICOM here</div>
+  <div class="hint">or click Choose DICOM · everything runs locally, nothing uploaded</div>
+</div>
+
+<div id="stage"><canvas id="out"></canvas></div>
+
+<div id="status">
+  <span id="msg">ready</span>
+  <span id="pbox"></span>
+  <span class="grow"></span>
+  <label>Depth <span id="depthVal">0.0</span>mm</label>
+  <input type="range" id="depth" min="-20" max="20" value="0" step="0.5" style="width:180px" disabled>
+  <label>Slab <span id="slabVal">15</span>mm</label>
+  <input type="range" id="slab" min="5" max="40" value="15" step="1">
+  <label>Contrast</label>
+  <input type="range" id="contrast" min="2" max="10" value="5" step="0.1">
+  <label>Gamma</label>
+  <input type="range" id="gamma" min="40" max="130" value="75" step="1">
+  <button id="flipBtn" disabled>Flip ↔</button>
+  <button id="flipVertBtn" disabled>Flip ↕</button>
+  <button id="saveBtn" disabled>💾 Save PNG</button>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const status = s => $('msg').innerHTML = s;
+const setProgress = (pct) => {
+  $('pbox').innerHTML = `<span id="progress"><div style="width:${pct}%"></div></span>`;
+};
+const clearProgress = () => { $('pbox').innerHTML = ''; };
+
+const state = { vol:null, w:0, h:0, d:0, sx:0.2, sy:0.2, sz:0.2, rs:1, ri:-1000, flipLR:false, flipVert:false, lastRaw:null, lastDims:null, cachedArch:null, offsetMm:0, depthStack:null };
+
+// ---------------- File loading ----------------
+const drop = $('drop'), stage = $('stage');
+['dragenter','dragover'].forEach(ev => document.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.add('drag');
+}));
+['dragleave','drop'].forEach(ev => document.addEventListener(ev, e => {
+  e.preventDefault();
+  if(ev==='drop'){ const f=e.dataTransfer.files[0]; if(f) handleFile(f); }
+  drop.classList.remove('drag');
+}));
+$('fileInput').addEventListener('change', e => { if(e.target.files[0]) handleFile(e.target.files[0]); });
+
+async function handleFile(f){
+  status(`Reading ${f.name} (${(f.size/1048576).toFixed(1)} MB)…`);
+  setProgress(10);
+  const reader = new FileReader();
+  reader.onprogress = ev => { if(ev.lengthComputable) setProgress(10 + (ev.loaded/ev.total)*40); };
+  reader.onload = () => {
+    setProgress(55);
+    setTimeout(() => {
+      try { parseDicom(new Uint8Array(reader.result)); }
+      catch(e){ status(`❌ ${e.message}`); console.error(e); clearProgress(); }
+    }, 20);
+  };
+  reader.readAsArrayBuffer(f);
+}
+
+function parseDicom(bytes){
+  const ds = dicomParser.parseDicom(bytes);
+  const rows = ds.uint16('x00280010'), cols = ds.uint16('x00280011');
+  const frames = parseInt(ds.string('x00280008')||'1',10);
+  const bits = ds.uint16('x00280100');
+  const pixelRep = ds.uint16('x00280103');
+  const rescaleSlope = parseFloat(ds.string('x00281053')||'1');
+  const rescaleIntercept = parseFloat(ds.string('x00281052')||'-1000');
+  const sliceTh = parseFloat(ds.string('x00180050')||'0.2');
+  const pxStr = ds.string('x00280030');
+  let spX, spY;
+  if(pxStr){ const p = pxStr.split('\\').map(parseFloat); spY = p[0]; spX = p[1]; }
+  else { spX = spY = sliceTh; }
+  if(bits !== 16) throw new Error(`only 16-bit DICOM supported (got ${bits})`);
+  const pix = ds.elements.x7fe00010;
+  if(!pix) throw new Error('no PixelData');
+
+  const total = rows*cols*frames;
+  const buf = ds.byteArray.buffer, off = pix.dataOffset;
+  const vol = pixelRep === 1 ? new Int16Array(buf, off, total) : new Uint16Array(buf, off, total);
+
+  state.vol = vol; state.w = cols; state.h = rows; state.d = frames;
+  state.sx = spX; state.sy = spY; state.sz = sliceTh;
+  state.rs = rescaleSlope; state.ri = rescaleIntercept;
+
+  setProgress(70);
+  status(`Loaded ${cols}×${rows}×${frames} @ ${spX.toFixed(2)}mm — detecting arch…`);
+  setTimeout(() => renderPipeline(), 20);
+}
+
+// ---------------- Pipeline ----------------
+async function renderPipeline(){
+  try {
+    const t0 = performance.now();
+    const curve = detectArch();
+    state.cachedArch = curve;
+    setProgress(70);
+    status(`Arch ${curve.mmLen.toFixed(0)}mm — rendering center view…`);
+    await new Promise(r => setTimeout(r, 10));
+    rerenderDRR();
+    drop.style.display = 'none';
+    stage.style.display = 'flex';
+    $('saveBtn').disabled = false;
+    $('flipBtn').disabled = false;
+    $('flipVertBtn').disabled = false;
+    const dt = ((performance.now()-t0)/1000).toFixed(1);
+    status(`✓ center view in ${dt}s · building depth stack for live slider…`);
+    await new Promise(r => setTimeout(r, 30));
+    await precomputeDepthStack();
+    $('depth').disabled = false;
+    status(`✓ live slider ready · arch ${curve.mmLen.toFixed(0)}mm · ${state.depthStack.length} depth layers`);
+    setTimeout(clearProgress, 800);
+  } catch(e){
+    status(`❌ ${e.message}`);
+    console.error(e);
+    clearProgress();
+  }
+}
+
+function rerenderDRR(){
+  const c = state.cachedArch;
+  if(!c) return;
+  const {raw, dZ} = drrRender(c.pts, c.nx, c.ny, state.offsetMm);
+  state.lastRaw = raw;
+  state.lastDims = {w:c.pts.length, h:dZ, mmW:c.mmLen, mmH:dZ*state.sz};
+  paintCanvas();
+}
+
+async function precomputeDepthStack(){
+  const c = state.cachedArch;
+  if(!c) return;
+  const mmRange = 20, step = 2;
+  const depthMms = [];
+  for(let mm=-mmRange; mm<=mmRange+0.01; mm+=step) depthMms.push(+(mm.toFixed(1)));
+
+  // First pass: render raw DRR at each depth
+  const rawList = [];
+  let N = 0, dZ = 0;
+  for(let i=0;i<depthMms.length;i++){
+    const mm = depthMms[i];
+    setProgress(70 + (i/depthMms.length)*22);
+    status(`Precomputing depth ${mm>=0?'+':''}${mm}mm (${i+1}/${depthMms.length})…`);
+    await new Promise(r => requestAnimationFrame(r));
+    const res = drrRender(c.pts, c.nx, c.ny, mm);
+    N = c.pts.length; dZ = res.dZ;
+    rawList.push({mm, raw: res.raw});
+  }
+
+  // Global percentile range from sampled values across all depths
+  const sampleN = Math.min(200000, rawList[0].raw.length * rawList.length);
+  const perLevel = Math.max(1, (rawList[0].raw.length * rawList.length / sampleN)|0);
+  const samples = [];
+  for(const r of rawList) for(let j=0;j<r.raw.length;j+=perLevel) samples.push(r.raw[j]);
+  samples.sort((a,b)=>a-b);
+  const lo = samples[Math.floor(samples.length*0.005)];
+  const hi = samples[Math.floor(samples.length*0.995)];
+
+  // Store raw (Float32) for each depth — tonemap on display for instant contrast/gamma updates
+  state.depthStack = rawList;
+  state.stackDims = {N, dZ, lo, hi};
+
+  // Show the current (0mm) frame
+  paintStackFrame(0);
+}
+
+function paintStackFrame(offsetMm){
+  const stack = state.depthStack;
+  if(!stack || !stack.length) return;
+  let best = stack[0];
+  for(const l of stack) if(Math.abs(l.mm - offsetMm) < Math.abs(best.mm - offsetMm)) best = l;
+
+  const {N, dZ, lo, hi} = state.stackDims;
+  const gamma = +$('gamma').value/100;
+  const contrast = +$('contrast').value;
+  const range = hi-lo || 1;
+
+  const out = new Uint8ClampedArray(best.raw.length*4);
+  if(state.flipLR){
+    for(let y=0;y<dZ;y++){
+      for(let x=0;x<N;x++){
+        const srcIdx = y*N + (N-1-x);
+        let v = (best.raw[srcIdx]-lo)/range;
+        if(v<0)v=0; else if(v>1)v=1;
+        v = Math.pow(v, gamma);
+        v = 1/(1+Math.exp(-(v-0.5)*contrast));
+        const g = (v*255)|0;
+        const p = (y*N + x)*4;
+        out[p]=g; out[p+1]=g; out[p+2]=g; out[p+3]=255;
+      }
+    }
+  } else {
+    for(let k=0;k<best.raw.length;k++){
+      let v = (best.raw[k]-lo)/range;
+      if(v<0)v=0; else if(v>1)v=1;
+      v = Math.pow(v, gamma);
+      v = 1/(1+Math.exp(-(v-0.5)*contrast));
+      const g = (v*255)|0;
+      out[k*4]=g; out[k*4+1]=g; out[k*4+2]=g; out[k*4+3]=255;
+    }
+  }
+  const img = new ImageData(out, N, dZ);
+
+  const src = $('out');
+  src.width = N; src.height = dZ;
+  src.getContext('2d').putImageData(img, 0, 0);
+  src.style.imageRendering = 'auto';
+}
+
+function rerenderDRR(){
+  const c = state.cachedArch;
+  if(!c) return;
+  const {raw, dZ} = drrRender(c.pts, c.nx, c.ny, state.offsetMm);
+  state.lastRaw = raw;
+  state.lastDims = {w:c.pts.length, h:dZ, mmW:c.mmLen, mmH:dZ*state.sz};
+  paintCanvas();
+}
+
+// ---------------- Arch auto-detect ----------------
+function detectArch(){
+  const {w,h,d,vol,rs,ri} = state;
+  const hu = (raw) => raw*rs + ri;
+
+  // Stage 1: find crown slice via CC-scoring
+  const enamelRaw = (2000 - ri)/rs;
+  let bestZ = -1, bestScore = -1;
+  const zStart = (d*0.20)|0, zEnd = (d*0.90)|0;
+  for(let z=zStart; z<zEnd; z++){
+    // Count tooth-sized components at this z (using pre-computed CC per slice would be ideal, but single-pass is fine)
+    const {sizes} = labelCC(vol, z*w*h, w, h, enamelRaw);
+    let teeth=0, bone=0;
+    for(let i=1;i<sizes.length;i++){
+      const s = sizes[i];
+      if(s>=40 && s<=4000) teeth++;
+      else if(s>4000) bone++;
+    }
+    const score = teeth - bone*5;
+    if(score > bestScore){ bestScore = score; bestZ = z; }
+  }
+  if(bestZ < 0) throw new Error('no crown slice found');
+
+  // Stage 2: get tooth centroids with ±2 z averaging
+  const centroids = getCentroids(bestZ, 2, enamelRaw, 30, 5000);
+  if(centroids.length < 6){
+    // Retry with looser threshold
+    const looserRaw = (1500 - ri)/rs;
+    const c2 = getCentroids(bestZ, 3, looserRaw, 20, 8000);
+    if(c2.length < 6) throw new Error(`only ${c2.length} teeth found`);
+    centroids.push(...c2.filter(p => !centroids.some(q => Math.abs(q[0]-p[0])<5 && Math.abs(q[1]-p[1])<5)));
+  }
+
+  // Stage 3: PCA + parabolic fit
+  const arch = fitParabola(centroids);
+
+  // Stage 4: arc-length resample
+  const resampled = resampleArcLength(arch, 0.5);
+  const mmLen = resampled.totalVox * state.sx;
+
+  // Stage 5: normals
+  const pts = resampled.pts;
+  const N = pts.length;
+  const nx = new Float32Array(N), ny = new Float32Array(N);
+  for(let i=0;i<N;i++){
+    const a = pts[Math.max(0,i-3)], b = pts[Math.min(N-1,i+3)];
+    let tx = b[0]-a[0], ty = b[1]-a[1];
+    const L = Math.hypot(tx,ty)||1;
+    nx[i] = -ty/L; ny[i] = tx/L;
+  }
+
+  // Auto-detect Z orientation: mandible (inferior) has denser cortical bone than maxilla.
+  // Count dense voxels at crownZ ± offset; the denser side is the mandible = inferior.
+  const toothRaw = (1500 - state.ri)/state.rs;
+  const zOff = Math.min(40, Math.max(10, Math.floor(d*0.1)));
+  const zAbove = Math.min(d-1, bestZ + zOff);
+  const zBelow = Math.max(0, bestZ - zOff);
+  const countDense = z => { let c=0; const b=z*w*h; for(let i=0;i<w*h;i++) if(vol[b+i]>toothRaw) c++; return c; };
+  const cAbove = countDense(zAbove);
+  const cBelow = countDense(zBelow);
+  // If the slice ABOVE crowns has more dense bone, then "above" means mandible → Z increases inferior → flip vertically
+  state.flipVert = cAbove > cBelow * 1.15;
+  console.log(`Z orientation: above=${cAbove} below=${cBelow} → flipVert=${state.flipVert}`);
+
+  return { pts, nx, ny, mmLen, crownZ: bestZ };
+}
+
+function getCentroids(zCenter, zAvg, huRawTh, minSize, maxSize){
+  const {w,h,d,vol} = state;
+  const mask = new Uint8Array(w*h);
+  for(let dz=-zAvg; dz<=zAvg; dz++){
+    const z = zCenter+dz;
+    if(z<0 || z>=d) continue;
+    const base = z*w*h;
+    for(let i=0;i<w*h;i++) if(vol[base+i] > huRawTh) mask[i] = 1;
+  }
+  // Erode 3×3
+  const er = new Uint8Array(w*h);
+  for(let y=1;y<h-1;y++) for(let x=1;x<w-1;x++){
+    const p = y*w+x;
+    if(mask[p] && mask[p-w] && mask[p+w] && mask[p-1] && mask[p+1]) er[p]=1;
+  }
+  const {labels, sizes} = labelCCMask(er, w, h);
+  // Accumulate centroids of valid-sized components
+  const n = sizes.length;
+  const cx = new Float32Array(n), cy = new Float32Array(n);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const L = labels[y*w+x];
+    if(L>0){ cx[L]+=x; cy[L]+=y; }
+  }
+  const out = [];
+  for(let i=1;i<n;i++){
+    if(sizes[i]>=minSize && sizes[i]<=maxSize){
+      out.push([cx[i]/sizes[i], cy[i]/sizes[i]]);
+    }
+  }
+  return out;
+}
+
+// Connected components on a volume slice thresholded by huRawTh
+function labelCC(vol, baseOffset, w, h, huRawTh){
+  const mask = new Uint8Array(w*h);
+  for(let i=0;i<w*h;i++) if(vol[baseOffset+i] > huRawTh) mask[i]=1;
+  return labelCCMask(mask, w, h);
+}
+
+function labelCCMask(mask, w, h){
+  const labels = new Int32Array(w*h);
+  const sizes = [0];
+  const stack = [];
+  let next = 1;
+  for(let p=0; p<w*h; p++){
+    if(mask[p] && labels[p]===0){
+      labels[p] = next;
+      stack.length = 0; stack.push(p);
+      let size = 0;
+      while(stack.length){
+        const q = stack.pop(); size++;
+        const x = q%w, y = (q/w)|0;
+        if(x>0   && mask[q-1] && labels[q-1]===0){ labels[q-1]=next; stack.push(q-1); }
+        if(x<w-1 && mask[q+1] && labels[q+1]===0){ labels[q+1]=next; stack.push(q+1); }
+        if(y>0   && mask[q-w] && labels[q-w]===0){ labels[q-w]=next; stack.push(q-w); }
+        if(y<h-1 && mask[q+w] && labels[q+w]===0){ labels[q+w]=next; stack.push(q+w); }
+      }
+      sizes.push(size);
+      next++;
+    }
+  }
+  return { labels, sizes, count: next-1 };
+}
+
+// PCA + parabolic fit for dental arch
+function fitParabola(points){
+  const n = points.length;
+  let mx=0, my=0;
+  for(const p of points){ mx+=p[0]; my+=p[1]; }
+  mx/=n; my/=n;
+  let sxx=0, sxy=0, syy=0;
+  for(const p of points){
+    const dx=p[0]-mx, dy=p[1]-my;
+    sxx+=dx*dx; sxy+=dx*dy; syy+=dy*dy;
+  }
+  sxx/=n; sxy/=n; syy/=n;
+  // 2x2 eigendecomposition
+  const tr = sxx+syy, det = sxx*syy - sxy*sxy;
+  const disc = Math.sqrt(Math.max(0, tr*tr/4 - det));
+  const e1 = tr/2 + disc;
+  // Principal eigenvector
+  let vx, vy;
+  if(Math.abs(sxy) > 1e-8){ vx = e1 - syy; vy = sxy; }
+  else { vx = sxx >= syy ? 1 : 0; vy = sxx >= syy ? 0 : 1; }
+  const L = Math.hypot(vx,vy)||1; vx/=L; vy/=L;
+  const ux = -vy, uy = vx;
+
+  // Project points into PCA frame
+  const rx = new Float64Array(n), ry = new Float64Array(n);
+  for(let i=0;i<n;i++){
+    const dx = points[i][0]-mx, dy = points[i][1]-my;
+    rx[i] = dx*vx + dy*vy;
+    ry[i] = dx*ux + dy*uy;
+  }
+  // Polyfit y=ax²+bx+c
+  let Sx=0, Sx2=0, Sx3=0, Sx4=0, Sy=0, Sxy2=0, Sx2y=0;
+  for(let i=0;i<n;i++){
+    const x=rx[i], y=ry[i], x2=x*x;
+    Sx+=x; Sx2+=x2; Sx3+=x2*x; Sx4+=x2*x2;
+    Sy+=y; Sxy2+=x*y; Sx2y+=x2*y;
+  }
+  const [c, b, a] = solve3([[n,Sx,Sx2],[Sx,Sx2,Sx3],[Sx2,Sx3,Sx4]], [Sy,Sxy2,Sx2y]);
+
+  // Sample along x range
+  let minX = Infinity, maxX = -Infinity;
+  for(let i=0;i<n;i++){ if(rx[i]<minX) minX=rx[i]; if(rx[i]>maxX) maxX=rx[i]; }
+  const margin = (maxX-minX)*0.05;
+  const M = 800;
+  const curve = new Array(M);
+  for(let i=0;i<M;i++){
+    const x = minX - margin + (maxX-minX+2*margin) * (i/(M-1));
+    const y = a*x*x + b*x + c;
+    // Back to original frame
+    curve[i] = [mx + x*vx + y*ux, my + x*vy + y*uy];
+  }
+  return curve;
+}
+
+function solve3(M, v){
+  const [[a11,a12,a13],[a21,a22,a23],[a31,a32,a33]] = M;
+  const det = a11*(a22*a33-a23*a32) - a12*(a21*a33-a23*a31) + a13*(a21*a32-a22*a31);
+  if(Math.abs(det) < 1e-12) return [0,0,0];
+  const [v1,v2,v3] = v;
+  const d0 = v1*(a22*a33-a23*a32) - a12*(v2*a33-a23*v3) + a13*(v2*a32-a22*v3);
+  const d1 = a11*(v2*a33-a23*v3) - v1*(a21*a33-a23*a31) + a13*(a21*v3-v2*a31);
+  const d2 = a11*(a22*v3-v2*a32) - a12*(a21*v3-v2*a31) + v1*(a21*a32-a22*a31);
+  return [d0/det, d1/det, d2/det];
+}
+
+function resampleArcLength(curve, stepVox){
+  const cum = [0];
+  for(let i=1;i<curve.length;i++){
+    cum.push(cum[i-1] + Math.hypot(curve[i][0]-curve[i-1][0], curve[i][1]-curve[i-1][1]));
+  }
+  const total = cum[cum.length-1];
+  const n = Math.max(400, (total/stepVox)|0);
+  const pts = new Array(n);
+  let j = 0;
+  for(let i=0;i<n;i++){
+    const t = (i/(n-1))*total;
+    while(j < cum.length-2 && cum[j+1] < t) j++;
+    const seg = cum[j+1]-cum[j] || 1;
+    const f = (t-cum[j])/seg;
+    pts[i] = [curve[j][0] + (curve[j+1][0]-curve[j][0])*f, curve[j][1] + (curve[j+1][1]-curve[j][1])*f];
+  }
+  return { pts, totalVox: total };
+}
+
+// ---------------- DRR rendering ----------------
+function drrRender(pts, nx, ny, offsetMm=0){
+  const {w,h,d,vol,rs,ri,sx} = state;
+  const slabMm = +$('slab').value;
+  const slabHalf = slabMm / sx / 2;
+  const offsetVox = offsetMm / sx;
+  const N = pts.length;
+
+  // Z crop to jaw
+  const tissueRaw = (-200 - ri)/rs;
+  let zLo = 0, zHi = d-1;
+  const thr = w*h*0.05;
+  for(let z=0;z<d;z++){ let c=0; const b=z*w*h; for(let k=0;k<w*h;k++) if(vol[b+k]>tissueRaw) c++; if(c>thr){ zLo=z; break; } }
+  for(let z=d-1;z>=0;z--){ let c=0; const b=z*w*h; for(let k=0;k<w*h;k++) if(vol[b+k]>tissueRaw) c++; if(c>thr){ zHi=z; break; } }
+  zLo = Math.max(0,zLo-2); zHi = Math.min(d-1,zHi+2);
+  const dZ = zHi-zLo+1;
+
+  const raw = new Float32Array(N*dZ);
+  for(let i=0;i<N;i++){
+    const nxi=nx[i], nyi=ny[i];
+    const cx=pts[i][0] + nxi*offsetVox, cy=pts[i][1] + nyi*offsetVox;
+    for(let zi=0; zi<dZ; zi++){
+      // row 0 = superior. If flipVert, volume Z grows inferior→superior so row 0 = zHi.
+      // Otherwise (volume stored superior→inferior) row 0 = zLo.
+      const z = state.flipVert ? (zLo + zi) : (zHi - zi);
+      const base = z*w*h;
+      let acc = 0;
+      for(let t=-slabHalf; t<=slabHalf; t+=1){
+        const xs = cx + nxi*t, ys = cy + nyi*t;
+        if(xs<0 || ys<0 || xs>=w-1 || ys>=h-1) continue;
+        const xi=xs|0, yi=ys|0, fx=xs-xi, fy=ys-yi;
+        const p00=vol[base+yi*w+xi], p10=vol[base+yi*w+xi+1],
+              p01=vol[base+(yi+1)*w+xi], p11=vol[base+(yi+1)*w+xi+1];
+        const v = p00*(1-fx)*(1-fy) + p10*fx*(1-fy) + p01*(1-fx)*fy + p11*fx*fy;
+        const hu = v*rs + ri;
+        const mu = hu + 1000;
+        if(mu > 0) acc += mu;
+      }
+      raw[zi*N + i] = acc;
+    }
+  }
+  return { raw, dZ };
+}
+
+// ---------------- Tone mapping + display ----------------
+function paintCanvas(){
+  if(!state.lastRaw) return;
+  const raw = state.lastRaw;
+  const {w:N, h:dZ, mmW, mmH} = state.lastDims;
+  const gamma = (+$('gamma').value)/100;
+  const contrast = +$('contrast').value;
+
+  // Percentile range via histogram
+  let mn=Infinity, mx=-Infinity;
+  for(let i=0;i<raw.length;i++){ const v=raw[i]; if(v<mn)mn=v; if(v>mx)mx=v; }
+  const bins=512, hist=new Uint32Array(bins), range=mx-mn||1;
+  for(let i=0;i<raw.length;i++){ let b=((raw[i]-mn)/range*bins)|0; if(b<0)b=0;else if(b>=bins)b=bins-1; hist[b]++; }
+  const total = raw.length;
+  const loT = total*0.005, hiT = total*0.995;
+  let cum=0, lo=mn, hi=mx, foundLo=false;
+  for(let i=0;i<bins;i++){
+    cum += hist[i];
+    if(!foundLo && cum>=loT){ lo = mn + (i/bins)*range; foundLo=true; }
+    if(cum>=hiT){ hi = mn + ((i+1)/bins)*range; break; }
+  }
+
+  // Sigmoid contrast curve
+  const rangePx = hi-lo || 1;
+  const out8 = new Uint8ClampedArray(N*dZ);
+  for(let i=0;i<raw.length;i++){
+    let v = (raw[i]-lo)/rangePx;
+    if(v<0) v=0; else if(v>1) v=1;
+    v = Math.pow(v, gamma);
+    v = 1/(1+Math.exp(-(v-0.5)*contrast));
+    out8[i] = (v*255)|0;
+  }
+  // Renormalize after sigmoid
+  let omn=255, omx=0;
+  for(let i=0;i<out8.length;i++){ if(out8[i]<omn) omn=out8[i]; if(out8[i]>omx) omx=out8[i]; }
+  const orange = (omx-omn)||1;
+  for(let i=0;i<out8.length;i++) out8[i] = ((out8[i]-omn)/orange*255)|0;
+
+  // Build ImageData (possibly L-R flip)
+  const src = $('out');
+  src.width = N; src.height = dZ;
+  const ctx = src.getContext('2d');
+  const img = ctx.createImageData(N, dZ);
+  for(let y=0;y<dZ;y++){
+    for(let x=0;x<N;x++){
+      const sx = state.flipLR ? (N-1-x) : x;
+      const g = out8[y*N + sx];
+      const p = (y*N + x)*4;
+      img.data[p]=g; img.data[p+1]=g; img.data[p+2]=g; img.data[p+3]=255;
+    }
+  }
+  ctx.putImageData(img,0,0);
+
+  // Upscale with smoothing and apply unsharp mask in a second canvas
+  const targetW = 1800;
+  const scale = targetW / N;
+  const outW = (N*scale)|0, outH = (dZ * (state.sz / state.sx) * scale)|0;
+  const c2 = document.createElement('canvas');
+  c2.width = outW; c2.height = outH;
+  const ctx2 = c2.getContext('2d');
+  ctx2.imageSmoothingEnabled = true;
+  ctx2.imageSmoothingQuality = 'high';
+  ctx2.drawImage(src, 0, 0, outW, outH);
+
+  // Unsharp mask (simple): blur then subtract
+  unsharpMask(c2, 1.2, 0.5);
+
+  // Display final on main canvas
+  src.width = outW; src.height = outH;
+  src.getContext('2d').drawImage(c2, 0, 0);
+}
+
+function unsharpMask(canvas, radius, amount){
+  const ctx = canvas.getContext('2d');
+  const w=canvas.width, h=canvas.height;
+  const orig = ctx.getImageData(0,0,w,h);
+  // Quick box blur (separable, radius≈1 iteration for radius param 1.2)
+  const blurred = boxBlur(orig, w, h, Math.max(1, Math.round(radius)));
+  // Unsharp: out = orig + amount*(orig - blur)
+  const d = orig.data, b = blurred.data;
+  for(let i=0;i<d.length;i+=4){
+    const diff = d[i] - b[i];
+    let v = d[i] + amount*diff;
+    if(v<0) v=0; else if(v>255) v=255;
+    d[i]=d[i+1]=d[i+2] = v;
+  }
+  ctx.putImageData(orig, 0, 0);
+}
+
+function boxBlur(imgData, w, h, r){
+  const src = imgData.data;
+  const dst = new Uint8ClampedArray(src.length);
+  // Horizontal
+  const tmp = new Uint8ClampedArray(src.length);
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      let s=0, n=0;
+      for(let dx=-r; dx<=r; dx++){
+        const xx = x+dx; if(xx<0||xx>=w) continue;
+        s += src[(y*w+xx)*4]; n++;
+      }
+      const p = (y*w+x)*4; tmp[p]=tmp[p+1]=tmp[p+2]= s/n; tmp[p+3]=255;
+    }
+  }
+  // Vertical
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      let s=0, n=0;
+      for(let dy=-r; dy<=r; dy++){
+        const yy = y+dy; if(yy<0||yy>=h) continue;
+        s += tmp[(yy*w+x)*4]; n++;
+      }
+      const p = (y*w+x)*4; dst[p]=dst[p+1]=dst[p+2]= s/n; dst[p+3]=255;
+    }
+  }
+  return new ImageData(dst, w, h);
+}
+
+// ---------------- UI wiring ----------------
+$('slab').addEventListener('change', async e => {
+  $('slabVal').textContent = e.target.value;
+  if(!state.cachedArch) return;
+  $('depth').disabled = true;
+  state.depthStack = null;
+  status('Rebuilding depth stack with new slab…');
+  await new Promise(r => setTimeout(r, 30));
+  rerenderDRR();
+  await precomputeDepthStack();
+  paintStackFrame(state.offsetMm);
+  $('depth').disabled = false;
+  status(`✓ slab ${e.target.value}mm · ${state.depthStack.length} depth layers`);
+  setTimeout(clearProgress, 800);
+});
+$('slab').addEventListener('input', e => $('slabVal').textContent = e.target.value);
+
+$('depth').addEventListener('input', e => {
+  const v = +e.target.value;
+  $('depthVal').textContent = v.toFixed(1);
+  state.offsetMm = v;
+  if(state.depthStack){
+    paintStackFrame(v);
+    const side = v < -0.5 ? 'lingual' : v > 0.5 ? 'buccal' : 'center';
+    status(`depth ${v>=0?'+':''}${v.toFixed(1)}mm · ${side}`);
+  }
+});
+
+function onToneChange(){
+  if(state.depthStack) paintStackFrame(state.offsetMm);
+  else paintCanvas();
+}
+$('contrast').addEventListener('input', onToneChange);
+$('gamma').addEventListener('input', onToneChange);
+$('flipBtn').addEventListener('click', () => {
+  state.flipLR = !state.flipLR;
+  if(state.depthStack) paintStackFrame(state.offsetMm);
+  else paintCanvas();
+});
+$('flipVertBtn').addEventListener('click', async () => {
+  state.flipVert = !state.flipVert;
+  if(!state.cachedArch) return;
+  // flipVert changes the DRR slab z-iteration, so we must re-run the DRR
+  $('flipVertBtn').disabled = true;
+  $('depth').disabled = true;
+  status('Flipping vertical — rebuilding depth stack…');
+  await new Promise(r => setTimeout(r, 30));
+  state.depthStack = null;
+  rerenderDRR();
+  await precomputeDepthStack();
+  paintStackFrame(state.offsetMm);
+  $('depth').disabled = false;
+  $('flipVertBtn').disabled = false;
+  status(`✓ flipped vertical · depth ${state.offsetMm.toFixed(1)}mm`);
+  setTimeout(clearProgress, 800);
+});
+$('saveBtn').addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.download = 'panoramic.png';
+  a.href = $('out').toDataURL('image/png');
+  a.click();
+});
+</script>
+</body>
+</html>

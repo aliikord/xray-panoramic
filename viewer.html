@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Dental CBCT Viewer — Implant Planning</title>
+<script src="https://cdn.jsdelivr.net/npm/dicom-parser@1.8.21/dist/dicomParser.min.js"></script>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#121821; --line:#1f2936; --text:#e6edf3; --muted:#8a97a7;
+    --gold:#d4af37; --accent:#2b7fff; --red:#ff5a5a; --green:#38d39f;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;height:100%;overflow:hidden}
+  header{display:flex;align-items:center;gap:14px;padding:10px 16px;border-bottom:1px solid var(--line);background:#0e141c}
+  header h1{font-size:16px;margin:0;font-weight:600;color:var(--gold)}
+  header .sub{color:var(--muted);font-size:12px}
+  header .grow{flex:1}
+  header button,header label.btn{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:6px 12px;border-radius:6px;font-size:13px;cursor:pointer}
+  header button:hover,header label.btn:hover{border-color:var(--gold)}
+  header input[type=file]{display:none}
+
+  #status{padding:6px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);background:#0e141c;min-height:26px}
+  #progress{display:inline-block;width:240px;height:6px;background:#1a222d;border-radius:3px;vertical-align:middle;margin-left:10px;overflow:hidden}
+  #progress div{height:100%;background:var(--gold);width:0%;transition:width .2s}
+
+  main{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2px;background:var(--line);height:calc(100vh - 90px)}
+  .panel{background:#000;position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center}
+  .panel canvas{image-rendering:pixelated;cursor:crosshair}
+  .panel .title{position:absolute;top:6px;left:10px;font-size:12px;color:var(--gold);font-weight:600;letter-spacing:.5px;pointer-events:none;text-shadow:0 0 4px #000}
+  .panel .meta{position:absolute;bottom:6px;left:10px;font-size:11px;color:var(--muted);pointer-events:none;text-shadow:0 0 4px #000;font-family:ui-monospace,Menlo,monospace}
+  .panel .slider{position:absolute;right:6px;top:28px;bottom:28px;width:20px;display:flex;align-items:center;justify-content:center}
+  .panel .slider input{writing-mode:bt-lr;-webkit-appearance:slider-vertical;width:4px;height:100%}
+  .panel .ori{position:absolute;font-size:10px;color:#9fb3c8;font-weight:700;pointer-events:none;text-shadow:0 0 4px #000}
+  .ori.t{top:6px;left:50%;transform:translateX(-50%)}
+  .ori.b{bottom:6px;left:50%;transform:translateX(-50%)}
+  .ori.l{left:6px;top:50%;transform:translateY(-50%)}
+  .ori.r{right:30px;top:50%;transform:translateY(-50%)}
+
+  #controls{position:fixed;bottom:0;left:0;right:0;display:flex;gap:14px;align-items:center;padding:8px 16px;background:#0e141c;border-top:1px solid var(--line);font-size:12px;z-index:5}
+  #controls .group{display:flex;gap:6px;align-items:center}
+  #controls label{color:var(--muted)}
+  #controls input[type=range]{width:140px}
+  #controls select,#controls input[type=number]{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:3px 6px;border-radius:4px;font-size:12px}
+
+  .empty{color:var(--muted);font-size:14px;text-align:center;padding:40px}
+  kbd{background:#1a222d;padding:1px 5px;border-radius:3px;font-size:10px;color:var(--gold);border:1px solid var(--line)}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>🦷 Dental CBCT Viewer</h1>
+  <span class="sub">MPR · MIP · Implant Planning</span>
+  <div class="grow"></div>
+  <label class="btn" for="fileInput">📁 Load DICOM (.dcm)</label>
+  <input type="file" id="fileInput" accept=".dcm,application/dicom" />
+  <button id="presetBone">Bone Preset</button>
+  <button id="presetSoft">Soft Tissue</button>
+  <button id="presetTeeth">Teeth</button>
+  <button id="resetBtn">Reset View</button>
+</header>
+
+<div id="status">Load the Image.dcm file from this folder. <kbd>scroll</kbd> change slice · <kbd>click</kbd> move crosshair · <kbd>drag</kbd> pan · <kbd>shift+drag</kbd> window/level</div>
+
+<main id="viewer">
+  <div class="panel" id="p-axial">
+    <div class="title">AXIAL (top-down)</div>
+    <div class="ori t">A</div><div class="ori b">P</div><div class="ori l">R</div><div class="ori r">L</div>
+    <canvas id="c-axial" width="512" height="512"></canvas>
+    <div class="meta" id="m-axial"></div>
+    <div class="slider"><input type="range" id="s-axial" min="0" max="0" value="0" orient="vertical"></div>
+  </div>
+  <div class="panel" id="p-coronal">
+    <div class="title">CORONAL (front view)</div>
+    <div class="ori t">S</div><div class="ori b">I</div><div class="ori l">R</div><div class="ori r">L</div>
+    <canvas id="c-coronal" width="512" height="512"></canvas>
+    <div class="meta" id="m-coronal"></div>
+    <div class="slider"><input type="range" id="s-coronal" min="0" max="0" value="0" orient="vertical"></div>
+  </div>
+  <div class="panel" id="p-sagittal">
+    <div class="title">SAGITTAL (side view)</div>
+    <div class="ori t">S</div><div class="ori b">I</div><div class="ori l">A</div><div class="ori r">P</div>
+    <canvas id="c-sagittal" width="512" height="512"></canvas>
+    <div class="meta" id="m-sagittal"></div>
+    <div class="slider"><input type="range" id="s-sagittal" min="0" max="0" value="0" orient="vertical"></div>
+  </div>
+  <div class="panel" id="p-mip">
+    <div class="title">MIP — Panoramic-like (max intensity)</div>
+    <canvas id="c-mip" width="512" height="512"></canvas>
+    <div class="meta" id="m-mip"></div>
+  </div>
+</main>
+
+<div id="controls">
+  <div class="group">
+    <label>Window:</label>
+    <input type="range" id="ww" min="1" max="4000" value="2000">
+    <span id="ww-val">2000</span>
+  </div>
+  <div class="group">
+    <label>Level:</label>
+    <input type="range" id="wl" min="-1000" max="3000" value="400">
+    <span id="wl-val">400</span>
+  </div>
+  <div class="group">
+    <label>Zoom:</label>
+    <input type="range" id="zoom" min="50" max="400" value="100">
+    <span id="zoom-val">100%</span>
+  </div>
+  <div class="group">
+    <label>Pano mode:</label>
+    <select id="panoMode">
+      <option value="flat" selected>Flat MIP</option>
+      <option value="curved">Curved (follow arch)</option>
+    </select>
+    <label>MIP axis:</label>
+    <select id="mipAxis">
+      <option value="sagittal">Sagittal (L→R)</option>
+      <option value="coronal" selected>Coronal (A→P)</option>
+      <option value="axial">Axial (top-down)</option>
+    </select>
+    <label>Slab:</label>
+    <input type="number" id="mipSlab" value="120" min="1" max="401" style="width:56px">
+  </div>
+  <div class="group">
+    <label>Projection:</label>
+    <select id="projection">
+      <option value="xray" selected>X-ray (ray-sum) — clinical pano look</option>
+      <option value="mean">Mean (smooth)</option>
+      <option value="mip">MIP (bright only)</option>
+    </select>
+  </div>
+  <div class="group" id="archControls">
+    <button id="archAuto">🪄 Auto-detect Arch</button>
+    <button id="archMode">✏️ Draw Arch</button>
+    <button id="archClear">Clear</button>
+    <span id="archInfo" style="color:var(--muted)">0 points</span>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+const state = {
+  vol: null,        // Int16Array or Uint16Array of size W*H*D
+  w:0, h:0, d:0,
+  spacingX:1, spacingY:1, spacingZ:1,
+  rescaleSlope:1, rescaleIntercept:0,
+  min:0, max:4095,
+  ww:2000, wl:400,
+  zoom:1,
+  cx:0, cy:0, cz:0, // crosshair position (voxel index)
+  mipAxis:'coronal', mipSlab:120,
+  panoMode:'flat', projection:'xray',
+  archPoints:[], archMode:false, archZ:null,
+  dragging:null, lastX:0, lastY:0,
+};
+
+const $ = (id)=>document.getElementById(id);
+const status = (msg)=>{ $('status').innerHTML = msg; };
+
+// --- File loading ---
+$('fileInput').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if(!f) return;
+  status(`Reading ${f.name} (${(f.size/1024/1024).toFixed(1)} MB)… <span id="progress"><div></div></span>`);
+  const bar = () => document.querySelector('#progress div');
+
+  const reader = new FileReader();
+  reader.onprogress = ev => { if(ev.lengthComputable && bar()) bar().style.width = (ev.loaded/ev.total*50)+'%'; };
+  reader.onload = () => {
+    if(bar()) bar().style.width = '55%';
+    setTimeout(()=>parseDicom(new Uint8Array(reader.result), bar),20);
+  };
+  reader.readAsArrayBuffer(f);
+});
+
+function parseDicom(byteArray, barFn){
+  try{
+    const ds = dicomParser.parseDicom(byteArray);
+    const rows = ds.uint16('x00280010');
+    const cols = ds.uint16('x00280011');
+    const frames = parseInt(ds.string('x00280008') || '1', 10);
+    const bitsAllocated = ds.uint16('x00280100');
+    const pixelRepresentation = ds.uint16('x00280103'); // 0 unsigned, 1 signed
+    const pixelSpacing = (ds.string('x00280030') || '1\\1').split('\\').map(parseFloat);
+    const sliceThickness = parseFloat(ds.string('x00180050') || '1');
+    const rescaleSlope = parseFloat(ds.string('x00281053') || '1');
+    const rescaleIntercept = parseFloat(ds.string('x00281052') || '0');
+    const pixelElement = ds.elements.x7fe00010;
+    if(!pixelElement) throw new Error('No PixelData element found');
+
+    const totalVoxels = rows * cols * frames;
+    if(bitsAllocated !== 16) throw new Error('Only 16-bit DICOM supported, got '+bitsAllocated);
+
+    const buf = ds.byteArray.buffer;
+    const off = pixelElement.dataOffset;
+    const vol = pixelRepresentation === 1
+      ? new Int16Array(buf, off, totalVoxels)
+      : new Uint16Array(buf, off, totalVoxels);
+
+    if(barFn && barFn()) barFn().style.width='80%';
+
+    // Sample for min/max (fast)
+    let mn=Infinity, mx=-Infinity;
+    const step = Math.max(1, Math.floor(vol.length/500000));
+    for(let i=0;i<vol.length;i+=step){ const v=vol[i]; if(v<mn)mn=v; if(v>mx)mx=v; }
+    mn = mn*rescaleSlope + rescaleIntercept;
+    mx = mx*rescaleSlope + rescaleIntercept;
+
+    state.vol = vol;
+    state.w = cols; state.h = rows; state.d = frames;
+    state.spacingX = pixelSpacing[1]; state.spacingY = pixelSpacing[0]; state.spacingZ = sliceThickness;
+    state.rescaleSlope = rescaleSlope; state.rescaleIntercept = rescaleIntercept;
+    state.min = mn; state.max = mx;
+    state.cx = (cols>>1); state.cy = (rows>>1); state.cz = (frames>>1);
+
+    // Init sliders
+    $('s-axial').max   = frames-1; $('s-axial').value   = state.cz;
+    $('s-coronal').max = rows-1;   $('s-coronal').value = state.cy;
+    $('s-sagittal').max= cols-1;   $('s-sagittal').value= state.cx;
+    $('mipSlab').max = Math.max(cols,rows,frames);
+
+    if(barFn && barFn()) barFn().style.width='100%';
+    status(`✓ Loaded: ${cols}×${rows}×${frames} voxels · ${state.spacingX.toFixed(2)}×${state.spacingY.toFixed(2)}×${state.spacingZ.toFixed(2)} mm · range ${mn.toFixed(0)}→${mx.toFixed(0)} HU`);
+
+    applyPreset('bone');
+    renderAll();
+  }catch(err){
+    console.error(err);
+    status('❌ Error parsing DICOM: '+err.message);
+  }
+}
+
+// --- Rendering ---
+function winLevel(v){
+  const {ww,wl} = state;
+  const lo = wl - ww/2, hi = wl + ww/2;
+  if(v<=lo) return 0;
+  if(v>=hi) return 255;
+  return ((v-lo)/ww*255)|0;
+}
+
+function renderSlice(canvasId, metaId, view, idx){
+  const canvas = $(canvasId), ctx = canvas.getContext('2d');
+  if(!state.vol){ return; }
+  const {w,h,d,vol,rescaleSlope:rs,rescaleIntercept:ri} = state;
+
+  let sw, sh, get;
+  if(view==='axial'){       sw=w; sh=h; get=(x,y)=>vol[idx*w*h + y*w + x]; }
+  else if(view==='coronal'){ sw=w; sh=d; get=(x,y)=>vol[(d-1-y)*w*h + idx*w + x]; }
+  else if(view==='sagittal'){sw=h; sh=d; get=(x,y)=>vol[(d-1-y)*w*h + x*w + idx]; }
+
+  canvas.width = sw; canvas.height = sh;
+  const img = ctx.createImageData(sw, sh);
+  for(let y=0;y<sh;y++){
+    for(let x=0;x<sw;x++){
+      const v = get(x,y)*rs + ri;
+      const g = winLevel(v);
+      const p = (y*sw+x)*4;
+      img.data[p]=g; img.data[p+1]=g; img.data[p+2]=g; img.data[p+3]=255;
+    }
+  }
+  ctx.putImageData(img,0,0);
+  drawCrosshair(canvas, view);
+  if(view==='axial') drawArchOverlay(canvas);
+  const mm = (sw*state.spacingX).toFixed(0) + '×' + (sh*state.spacingY).toFixed(0) + 'mm';
+  $(metaId).textContent = `${view} #${idx+1}/${view==='axial'?d:view==='coronal'?h:w} · WW:${state.ww|0} WL:${state.wl|0} · ${mm}`;
+  fitCanvas(canvas);
+}
+
+function drawCrosshair(canvas, view){
+  const ctx = canvas.getContext('2d');
+  const {cx,cy,cz,w,h,d} = state;
+  let hx, vy;
+  if(view==='axial'){       hx=cx; vy=cy; }
+  else if(view==='coronal'){ hx=cx; vy=d-1-cz; }
+  else if(view==='sagittal'){hx=cy; vy=d-1-cz; }
+  ctx.strokeStyle='rgba(212,175,55,0.6)';
+  ctx.lineWidth=0.5;
+  ctx.setLineDash([3,3]);
+  ctx.beginPath();
+  ctx.moveTo(0,vy+0.5); ctx.lineTo(canvas.width,vy+0.5);
+  ctx.moveTo(hx+0.5,0); ctx.lineTo(hx+0.5,canvas.height);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function renderMIP(){
+  if(!state.vol) return;
+  if(state.panoMode==='curved' && state.archPoints.length>=3){ return renderCurvedPano(); }
+  const {w,h,d,vol,rescaleSlope:rs,rescaleIntercept:ri,mipAxis,mipSlab,cx,cy,cz} = state;
+  const canvas = $('c-mip'), ctx = canvas.getContext('2d');
+  let sw, sh, get;
+  const half = Math.floor(mipSlab/2);
+
+  if(mipAxis==='coronal'){
+    sw=w; sh=d;
+    const y0 = Math.max(0,cy-half), y1 = Math.min(h-1,cy+half);
+    get=(x,y)=>{ let m=-Infinity; for(let yy=y0;yy<=y1;yy++){ const v=vol[(d-1-y)*w*h + yy*w + x]; if(v>m)m=v; } return m; };
+  } else if(mipAxis==='sagittal'){
+    sw=h; sh=d;
+    const x0 = Math.max(0,cx-half), x1 = Math.min(w-1,cx+half);
+    get=(x,y)=>{ let m=-Infinity; for(let xx=x0;xx<=x1;xx++){ const v=vol[(d-1-y)*w*h + x*w + xx]; if(v>m)m=v; } return m; };
+  } else {
+    sw=w; sh=h;
+    const z0 = Math.max(0,cz-half), z1 = Math.min(d-1,cz+half);
+    get=(x,y)=>{ let m=-Infinity; for(let zz=z0;zz<=z1;zz++){ const v=vol[zz*w*h + y*w + x]; if(v>m)m=v; } return m; };
+  }
+  canvas.width=sw; canvas.height=sh;
+  const img = ctx.createImageData(sw,sh);
+  for(let y=0;y<sh;y++) for(let x=0;x<sw;x++){
+    const v = get(x,y)*rs + ri;
+    const g = winLevel(v);
+    const p = (y*sw+x)*4;
+    img.data[p]=g; img.data[p+1]=g; img.data[p+2]=g; img.data[p+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+  $('m-mip').textContent = `MIP ${mipAxis} slab ${mipSlab} · WW:${state.ww|0} WL:${state.wl|0}`;
+  fitCanvas(canvas);
+}
+
+function renderCurvedPano(){
+  const {w,h,d,vol,rescaleSlope:rs,rescaleIntercept:ri,mipSlab,spacingX,spacingZ} = state;
+  const canvas = $('c-mip'), ctx = canvas.getContext('2d');
+
+  // Oversample spline in proportion to spacing to match voxel size
+  const curveLenApprox = state.archPoints.reduce((a,p,i,arr)=> i? a + Math.hypot(p[0]-arr[i-1][0], p[1]-arr[i-1][1]) : 0, 0);
+  const N = Math.max(600, Math.min(1600, Math.floor(curveLenApprox * 2)));
+  const curve = catmullRomSpline(state.archPoints, N);
+  const NN = curve.length;
+
+  // Smoothed tangents for stable normals (reduces jitter of outer edge)
+  const nx = new Float32Array(NN), ny = new Float32Array(NN);
+  for(let i=0;i<NN;i++){
+    const a = curve[Math.max(0,i-3)], b = curve[Math.min(NN-1,i+3)];
+    let tx = b[0]-a[0], ty = b[1]-a[1];
+    const L = Math.hypot(tx,ty)||1; tx/=L; ty/=L;
+    nx[i] = -ty; ny[i] = tx;
+  }
+
+  // Crop Z to jaw region — find z-range with significant tissue (skip air slices)
+  const tissueTh = (-300 - ri)/rs;
+  let zTop = 0, zBot = d-1;
+  const minVoxels = (w*h)*0.02;
+  for(let z=0;z<d;z++){ let c=0; const b=z*w*h; for(let k=0;k<w*h;k++) if(vol[b+k]>tissueTh) c++; if(c>minVoxels){ zTop=z; break; } }
+  for(let z=d-1;z>=0;z--){ let c=0; const b=z*w*h; for(let k=0;k<w*h;k++) if(vol[b+k]>tissueTh) c++; if(c>minVoxels){ zBot=z; break; } }
+  const zPad = 4;
+  zTop = Math.max(0, zTop-zPad); zBot = Math.min(d-1, zBot+zPad);
+  const dZ = zBot - zTop + 1;
+
+  const sw = NN, sh = dZ;
+  canvas.width = sw; canvas.height = sh;
+
+  // Bilinear sampling within an axial slice (sub-voxel)
+  const sampleBilinear = (x, y, base) => {
+    if(x<0 || y<0 || x>=w-1 || y>=h-1) return NaN;
+    const xi = x|0, yi = y|0;
+    const fx = x-xi, fy = y-yi;
+    const p00 = vol[base + yi*w + xi];
+    const p10 = vol[base + yi*w + xi+1];
+    const p01 = vol[base + (yi+1)*w + xi];
+    const p11 = vol[base + (yi+1)*w + xi+1];
+    return p00*(1-fx)*(1-fy) + p10*fx*(1-fy) + p01*(1-fx)*fy + p11*fx*fy;
+  };
+
+  // Output in floating point — we'll auto-window at the end
+  const raw = new Float32Array(sw * sh);
+  const proj = state.projection;
+  const half = mipSlab/2;
+  const stepVox = 1.0; // sample along the slab every 1 voxel
+
+  for(let i=0;i<NN;i++){
+    const cxp = curve[i][0], cyp = curve[i][1];
+    const nxi = nx[i], nyi = ny[i];
+    for(let z=zTop; z<=zBot; z++){
+      const base = (d-1-z)*w*h;
+      let acc = 0, cnt = 0, maxV = -Infinity;
+      for(let t=-half; t<=half; t+=stepVox){
+        const xs = cxp + nxi*t, ys = cyp + nyi*t;
+        const v = sampleBilinear(xs, ys, base);
+        if(isNaN(v)) continue;
+        const hu = v*rs + ri;
+        if(proj==='mip'){ if(hu>maxV) maxV = hu; }
+        else if(proj==='mean'){ acc += hu; cnt++; }
+        else { // xray: true DRR — integrate (HU+1000), clamped to 0 (air=0, water=1000, bone=2000+)
+          const mu = hu + 1000; if(mu>0){ acc += mu; cnt++; }
+        }
+      }
+      let out;
+      if(proj==='mip') out = maxV===-Infinity ? -1000 : maxV;
+      else if(proj==='mean') out = cnt? acc/cnt : -1000;
+      else out = acc; // ray-sum accumulated attenuation
+      raw[(z-zTop)*sw + i] = out;
+    }
+  }
+
+  // Percentile-based auto-windowing via 512-bin histogram
+  const [lo, hi] = percentileRange(raw, 0.015, 0.9975);
+
+  // Paint to ImageData with gamma tweak for pano look (slightly brighter midtones)
+  const gamma = proj==='xray' ? 0.85 : 1.0;
+  const img = ctx.createImageData(sw, sh);
+  const range = (hi-lo) || 1;
+  for(let p=0;p<sw*sh;p++){
+    let v = (raw[p]-lo)/range;
+    if(v<0) v=0; else if(v>1) v=1;
+    v = Math.pow(v, gamma);
+    const g = (v*255)|0;
+    const i=p*4; img.data[i]=g; img.data[i+1]=g; img.data[i+2]=g; img.data[i+3]=255;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // Set aspect-correct display: arc-length uses spacingX (mm per voxel), height uses spacingZ
+  const lengthMm = (NN/ (NN/curveLenApprox)) * spacingX; // ≈ curveLenApprox × spacingX
+  const heightMm = dZ * spacingZ;
+  $('m-mip').textContent = `Pano DRR · ${proj} · ${lengthMm.toFixed(0)}×${heightMm.toFixed(0)}mm · slab ${(mipSlab*spacingX).toFixed(1)}mm · auto W/L`;
+  fitCanvasAspect(canvas, lengthMm, heightMm);
+}
+
+function percentileRange(buf, plo, phi){
+  let mn=Infinity, mx=-Infinity;
+  for(let i=0;i<buf.length;i++){ const v=buf[i]; if(v<mn)mn=v; if(v>mx)mx=v; }
+  const bins = 512, hist = new Uint32Array(bins);
+  const range = mx-mn || 1;
+  for(let i=0;i<buf.length;i++){
+    let b = ((buf[i]-mn)/range*bins)|0; if(b<0)b=0; else if(b>=bins)b=bins-1;
+    hist[b]++;
+  }
+  const total = buf.length;
+  const loT = total*plo, hiT = total*phi;
+  let cum=0, lo=mn, hi=mx, foundLo=false;
+  for(let i=0;i<bins;i++){
+    cum += hist[i];
+    if(!foundLo && cum>=loT){ lo = mn + (i/bins)*range; foundLo=true; }
+    if(cum>=hiT){ hi = mn + ((i+1)/bins)*range; break; }
+  }
+  return [lo, hi];
+}
+
+function fitCanvasAspect(canvas, widthMm, heightMm){
+  const panel = canvas.parentElement;
+  const pw = panel.clientWidth - 12, ph = panel.clientHeight - 12;
+  // Target physical aspect ratio
+  const aspect = widthMm / heightMm;
+  let dispW, dispH;
+  if(pw/ph > aspect){ dispH = ph; dispW = ph * aspect; }
+  else { dispW = pw; dispH = pw / aspect; }
+  dispW *= state.zoom; dispH *= state.zoom;
+  canvas.style.width = dispW+'px';
+  canvas.style.height = dispH+'px';
+  canvas.style.imageRendering = 'auto'; // smooth upscale for pano (not pixelated)
+}
+
+function autoDetectArch(){
+  if(!state.vol){ status('Load a DICOM first'); return; }
+  status('Auto-detecting arch…');
+  setTimeout(()=>{ try{ _autoDetectArchRun(); } catch(e){ console.error(e); status('Auto-detect error: '+e.message); } }, 20);
+}
+
+function _autoDetectArchRun(){
+  const t0 = performance.now();
+  const {w,h,d,vol,rescaleSlope:rs,rescaleIntercept:ri} = state;
+  const enamelTh = (1800 - ri)/rs;   // crowns / enamel
+  const toothTh  = (1200 - ri)/rs;   // teeth + dense bone
+
+  // Stage 1: find the tooth-crown axial slice — the one where high-HU voxels are most
+  // concentrated (compact) and plentiful. Scan only the mid Z range.
+  let bestZ = state.cz, bestScore = -Infinity;
+  const zStart = Math.floor(d*0.25), zEnd = Math.floor(d*0.85);
+  for(let z=zStart; z<zEnd; z++){
+    let cnt=0, sx=0, sy=0;
+    const base = z*w*h;
+    for(let y=0;y<h;y++){
+      const row = base + y*w;
+      for(let x=0;x<w;x++) if(vol[row+x] > enamelTh){ cnt++; sx+=x; sy+=y; }
+    }
+    if(cnt < 200) continue;
+    const cx = sx/cnt, cy = sy/cnt;
+    let spreadSq = 0;
+    for(let y=0;y<h;y++){
+      const row = base + y*w;
+      for(let x=0;x<w;x++) if(vol[row+x] > enamelTh){ const dx=x-cx, dy=y-cy; spreadSq += dx*dx+dy*dy; }
+    }
+    const rms = Math.sqrt(spreadSq/cnt);
+    const score = cnt / (rms + 20);          // compact clusters win
+    if(score > bestScore){ bestScore = score; bestZ = z; }
+  }
+
+  // Stage 2: stable mask averaged over ±3 slices around bestZ
+  const mask = new Uint8Array(w*h);
+  const zLo = Math.max(0,bestZ-3), zHi = Math.min(d-1,bestZ+3);
+  for(let z=zLo; z<=zHi; z++){
+    const base = z*w*h;
+    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+      if(vol[base+y*w+x] > toothTh) mask[y*w+x] = 1;
+    }
+  }
+  // Morphological erosion (3×3) to kill single-voxel noise
+  const clean = new Uint8Array(w*h);
+  for(let y=1;y<h-1;y++) for(let x=1;x<w-1;x++){
+    const p = y*w+x;
+    if(mask[p] && mask[p-w] && mask[p+w] && mask[p-1] && mask[p+1]) clean[p]=1;
+  }
+
+  // Collect all clean teeth voxels + bbox + centroid
+  const pts = [];
+  let mcx=0, mcy=0, minX=w, maxX=0, minY=h, maxY=0;
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    if(clean[y*w+x]){
+      pts.push(x, y);
+      mcx+=x; mcy+=y;
+      if(x<minX)minX=x; if(x>maxX)maxX=x;
+      if(y<minY)minY=y; if(y>maxY)maxY=y;
+    }
+  }
+  const N = pts.length>>1;
+  if(N < 300){ status('Auto-detect failed: not enough teeth voxels. Try manual.'); return; }
+  mcx/=N; mcy/=N;
+
+  // Stage 3: determine which side the arch opens (concave side) — try 4 candidate centers,
+  // one behind each bbox face, and pick the one with the widest contiguous angular arch.
+  const bboxW = maxX-minX, bboxH = maxY-minY;
+  const candidates = [
+    [mcx, minY - bboxH*0.35],  // arch opens UP
+    [mcx, maxY + bboxH*0.35],  // arch opens DOWN
+    [minX - bboxW*0.35, mcy],  // arch opens LEFT
+    [maxX + bboxW*0.35, mcy],  // arch opens RIGHT
+  ];
+
+  const nBins = 90;
+  let best = null;
+  for(const [ccx,ccy] of candidates){
+    const rmax = new Float32Array(nBins);
+    const xmax = new Float32Array(nBins);
+    const ymax = new Float32Array(nBins);
+    for(let i=0;i<N;i++){
+      const x = pts[i*2], y = pts[i*2+1];
+      const dx = x-ccx, dy = y-ccy;
+      const ang = Math.atan2(dy, dx);                 // -π..π
+      let b = Math.floor(((ang + Math.PI) / (2*Math.PI)) * nBins);
+      if(b>=nBins) b = nBins-1; if(b<0) b=0;
+      const r2 = dx*dx + dy*dy;
+      if(r2 > rmax[b]){ rmax[b] = r2; xmax[b] = x; ymax[b] = y; }
+    }
+    // find longest contiguous arc of non-empty bins (allow 1-bin gaps)
+    let bestStart=0, bestLen=0, curStart=-1, curLen=0;
+    for(let i=0;i<nBins*2;i++){
+      const b = i % nBins;
+      if(rmax[b] > 0){
+        if(curLen===0) curStart = b;
+        curLen++;
+        if(curLen > bestLen){ bestLen = curLen; bestStart = curStart; }
+      } else {
+        curLen = 0;
+      }
+      if(bestLen > nBins) break;
+    }
+    if(bestLen < 6) continue;
+    const arc = [];
+    for(let k=0;k<bestLen;k++){
+      const b = (bestStart + k) % nBins;
+      if(rmax[b] > 0) arc.push([xmax[b], ymax[b]]);
+    }
+    if(!best || arc.length > best.arc.length) best = {ccx, ccy, arc};
+  }
+  if(!best){ status('Auto-detect failed: no arch found. Try manual.'); return; }
+
+  // Stage 4: smooth the detected arch (Gaussian-ish moving average, reflect at ends)
+  const arc = best.arc;
+  const sm = [];
+  const k = 4, sigma = 2.0;
+  const wsum = [];
+  let W = 0;
+  for(let j=-k;j<=k;j++){ const g = Math.exp(-(j*j)/(2*sigma*sigma)); wsum.push(g); W += g; }
+  for(let i=0;i<arc.length;i++){
+    let sx=0, sy=0, sw=0;
+    for(let j=-k;j<=k;j++){
+      const idx = Math.min(arc.length-1, Math.max(0, i+j));
+      const g = wsum[j+k];
+      sx += arc[idx][0]*g; sy += arc[idx][1]*g; sw += g;
+    }
+    sm.push([sx/sw, sy/sw]);
+  }
+
+  // Stage 5: arc-length uniform resampling → 10 control points
+  const cum = [0];
+  for(let i=1;i<sm.length;i++) cum.push(cum[i-1] + Math.hypot(sm[i][0]-sm[i-1][0], sm[i][1]-sm[i-1][1]));
+  const total = cum[cum.length-1];
+  const numCtrl = 10;
+  const ctrl = [];
+  for(let i=0;i<numCtrl;i++){
+    const target = (i/(numCtrl-1)) * total;
+    let idx = 0;
+    while(idx < cum.length-1 && cum[idx+1] < target) idx++;
+    const seg = cum[idx+1]-cum[idx] || 1;
+    const t = (target - cum[idx]) / seg;
+    ctrl.push([(sm[idx][0] + (sm[idx+1][0]-sm[idx][0])*t)|0,
+               (sm[idx][1] + (sm[idx+1][1]-sm[idx][1])*t)|0]);
+  }
+
+  state.archPoints = ctrl;
+  state.cz = bestZ; state.archZ = bestZ;
+  state.panoMode = 'curved';
+  $('s-axial').value = bestZ;
+  $('panoMode').value = 'curved';
+  const lenMm = (total * state.spacingX).toFixed(1);
+  const dt = (performance.now()-t0).toFixed(0);
+  status(`✓ Arch auto-detected in ${dt}ms · Z=${bestZ} · arch length ≈ ${lenMm} mm · ${ctrl.length} control points`);
+  $('archInfo').textContent = `Auto: ${ctrl.length} pts · Z=${bestZ} · ${lenMm}mm arch`;
+  renderAll();
+}
+
+function fitCanvas(canvas){
+  const panel = canvas.parentElement;
+  const pw = panel.clientWidth - 12, ph = panel.clientHeight - 12;
+  const scale = Math.min(pw/canvas.width, ph/canvas.height) * state.zoom;
+  canvas.style.width = (canvas.width*scale)+'px';
+  canvas.style.height = (canvas.height*scale)+'px';
+}
+
+function renderAll(){
+  if(!state.vol) return;
+  renderSlice('c-axial','m-axial','axial', state.cz);
+  renderSlice('c-coronal','m-coronal','coronal', state.cy);
+  renderSlice('c-sagittal','m-sagittal','sagittal', state.cx);
+  renderMIP();
+}
+
+// --- Interaction ---
+function attachPanel(canvasId, view){
+  const c = $(canvasId);
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    if(!state.vol) return;
+    const dir = e.deltaY>0?1:-1;
+    if(view==='axial')      state.cz = Math.max(0,Math.min(state.d-1, state.cz+dir));
+    else if(view==='coronal')state.cy = Math.max(0,Math.min(state.h-1, state.cy+dir));
+    else if(view==='sagittal')state.cx = Math.max(0,Math.min(state.w-1, state.cx+dir));
+    $('s-axial').value=state.cz; $('s-coronal').value=state.cy; $('s-sagittal').value=state.cx;
+    renderAll();
+  }, {passive:false});
+
+  c.addEventListener('mousedown', e=>{
+    state.dragging = {view, shift:e.shiftKey};
+    state.lastX = e.clientX; state.lastY = e.clientY;
+    if(e.shiftKey) return;
+    if(view==='axial' && state.archMode){
+      addArchPoint(c, e);
+      return;
+    }
+    setCrosshairFromEvent(c, view, e);
+  });
+}
+
+function addArchPoint(canvas, e){
+  const rect = canvas.getBoundingClientRect();
+  const sx = (e.clientX-rect.left)/rect.width * canvas.width;
+  const sy = (e.clientY-rect.top)/rect.height * canvas.height;
+  state.archPoints.push([sx|0, sy|0]);
+  state.archZ = state.cz;
+  $('archInfo').textContent = `${state.archPoints.length} points — Z=${state.archZ}` + (state.archPoints.length>=3?' · pano ready':'');
+  renderSlice('c-axial','m-axial','axial', state.cz);
+  if(state.archPoints.length>=3 && state.panoMode==='curved') renderMIP();
+}
+
+function drawArchOverlay(canvas){
+  if(state.archPoints.length===0) return;
+  if(state.archZ !== null && state.cz !== state.archZ) return; // only on defining slice
+  const ctx = canvas.getContext('2d');
+  const pts = state.archPoints;
+  ctx.strokeStyle = '#38d39f'; ctx.lineWidth = 1;
+  if(pts.length>=2){
+    const curve = catmullRomSpline(pts, 200);
+    ctx.beginPath();
+    ctx.moveTo(curve[0][0]+0.5, curve[0][1]+0.5);
+    for(let i=1;i<curve.length;i++) ctx.lineTo(curve[i][0]+0.5, curve[i][1]+0.5);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#ffcc00';
+  pts.forEach((p,i)=>{
+    ctx.beginPath(); ctx.arc(p[0],p[1],2.5,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#000'; ctx.font='8px sans-serif'; ctx.fillText(i+1, p[0]+4, p[1]-4);
+    ctx.fillStyle = '#ffcc00';
+  });
+}
+
+function catmullRomSpline(points, samples){
+  if(points.length<2) return points.slice();
+  if(points.length===2){
+    const out=[]; for(let i=0;i<=samples;i++){ const t=i/samples; out.push([points[0][0]+(points[1][0]-points[0][0])*t, points[0][1]+(points[1][1]-points[0][1])*t]); } return out;
+  }
+  const p = [points[0], ...points, points[points.length-1]];
+  const out = [];
+  const per = Math.max(2, Math.floor(samples/(points.length-1)));
+  for(let i=0;i<p.length-3;i++){
+    const p0=p[i], p1=p[i+1], p2=p[i+2], p3=p[i+3];
+    for(let j=0;j<per;j++){
+      const t=j/per, t2=t*t, t3=t2*t;
+      const x = 0.5*((2*p1[0]) + (-p0[0]+p2[0])*t + (2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*t2 + (-p0[0]+3*p1[0]-3*p2[0]+p3[0])*t3);
+      const y = 0.5*((2*p1[1]) + (-p0[1]+p2[1])*t + (2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2 + (-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3);
+      out.push([x,y]);
+    }
+  }
+  out.push(points[points.length-1]);
+  return out;
+}
+
+function setCrosshairFromEvent(canvas, view, e){
+  const rect = canvas.getBoundingClientRect();
+  const sx = (e.clientX-rect.left)/rect.width * canvas.width;
+  const sy = (e.clientY-rect.top)/rect.height * canvas.height;
+  if(view==='axial'){       state.cx = sx|0; state.cy = sy|0; }
+  else if(view==='coronal'){ state.cx = sx|0; state.cz = state.d-1-(sy|0); }
+  else if(view==='sagittal'){state.cy = sx|0; state.cz = state.d-1-(sy|0); }
+  state.cx = Math.max(0,Math.min(state.w-1,state.cx));
+  state.cy = Math.max(0,Math.min(state.h-1,state.cy));
+  state.cz = Math.max(0,Math.min(state.d-1,state.cz));
+  $('s-axial').value=state.cz; $('s-coronal').value=state.cy; $('s-sagittal').value=state.cx;
+  renderAll();
+}
+
+document.addEventListener('mousemove', e=>{
+  if(!state.dragging) return;
+  if(state.dragging.shift){
+    const dx = e.clientX - state.lastX, dy = e.clientY - state.lastY;
+    state.ww = Math.max(1, state.ww + dx*4);
+    state.wl = state.wl + dy*4;
+    $('ww').value=state.ww; $('wl').value=state.wl;
+    $('ww-val').textContent=state.ww|0; $('wl-val').textContent=state.wl|0;
+    state.lastX=e.clientX; state.lastY=e.clientY;
+    renderAll();
+  }
+});
+document.addEventListener('mouseup', ()=>{ state.dragging=null; });
+
+['c-axial','c-coronal','c-sagittal'].forEach((id,i)=>{
+  attachPanel(id, ['axial','coronal','sagittal'][i]);
+});
+
+// Slice sliders
+$('s-axial').addEventListener('input',e=>{ state.cz=+e.target.value; renderAll(); });
+$('s-coronal').addEventListener('input',e=>{ state.cy=+e.target.value; renderAll(); });
+$('s-sagittal').addEventListener('input',e=>{ state.cx=+e.target.value; renderAll(); });
+
+// Window/Level
+$('ww').addEventListener('input',e=>{ state.ww=+e.target.value; $('ww-val').textContent=state.ww; renderAll(); });
+$('wl').addEventListener('input',e=>{ state.wl=+e.target.value; $('wl-val').textContent=state.wl; renderAll(); });
+$('zoom').addEventListener('input',e=>{ state.zoom=(+e.target.value)/100; $('zoom-val').textContent=e.target.value+'%'; renderAll(); });
+
+$('mipAxis').addEventListener('change',e=>{ state.mipAxis=e.target.value; renderMIP(); });
+$('mipSlab').addEventListener('input',e=>{ state.mipSlab=+e.target.value; renderMIP(); });
+$('panoMode').addEventListener('change',e=>{ state.panoMode=e.target.value; renderMIP(); });
+$('archMode').addEventListener('click',()=>{
+  state.archMode = !state.archMode;
+  $('archMode').style.borderColor = state.archMode ? 'var(--gold)' : 'var(--line)';
+  $('archMode').textContent = state.archMode ? '✓ Click axial to add' : '✏️ Draw Arch';
+  if(state.archMode){ $('panoMode').value='curved'; state.panoMode='curved'; }
+});
+$('archClear').addEventListener('click',()=>{
+  state.archPoints=[]; state.archZ=null;
+  $('archInfo').textContent = '0 points';
+  renderAll();
+});
+$('archAuto').addEventListener('click', autoDetectArch);
+$('projection').addEventListener('change',e=>{ state.projection=e.target.value; renderMIP(); });
+
+// Presets (HU-based, typical dental CBCT)
+function applyPreset(name){
+  const presets = {
+    bone:  {ww:2000, wl:400},
+    soft:  {ww:400,  wl:40},
+    teeth: {ww:3500, wl:1200},
+  };
+  const p = presets[name]; if(!p) return;
+  state.ww=p.ww; state.wl=p.wl;
+  $('ww').value=p.ww; $('wl').value=p.wl;
+  $('ww-val').textContent=p.ww; $('wl-val').textContent=p.wl;
+  renderAll();
+}
+$('presetBone').addEventListener('click',()=>applyPreset('bone'));
+$('presetSoft').addEventListener('click',()=>applyPreset('soft'));
+$('presetTeeth').addEventListener('click',()=>applyPreset('teeth'));
+
+$('resetBtn').addEventListener('click',()=>{
+  if(!state.vol) return;
+  state.cx=state.w>>1; state.cy=state.h>>1; state.cz=state.d>>1;
+  state.zoom=1; $('zoom').value=100; $('zoom-val').textContent='100%';
+  $('s-axial').value=state.cz; $('s-coronal').value=state.cy; $('s-sagittal').value=state.cx;
+  applyPreset('bone');
+});
+
+window.addEventListener('resize',()=>{ if(state.vol) renderAll(); });
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+# Never commit patient data
+*.dcm
+*.DCM
+*_pano.png
+*_pano.jpg
+*.heic
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
